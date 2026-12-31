@@ -1,7 +1,6 @@
 -- RKM Nagpur Learning Portal. Run once in Supabase SQL Editor.
+-- Student scores are calculated in this database, not trusted from the browser.
 -- Only the trusted account with app_metadata.role = 'admin' can read results/manage questions.
--- Public question RPC omits correct_option.
-
 create extension if not exists pgcrypto;
 create table if not exists public.questions (
  id uuid primary key default gen_random_uuid(),
@@ -40,10 +39,10 @@ drop policy if exists "Only portal admin updates questions" on public.questions;
 create policy "Only portal admin updates questions" on public.questions for update to authenticated using(public.is_portal_admin()) with check(public.is_portal_admin());
 drop policy if exists "Only portal admin deletes questions" on public.questions;
 create policy "Only portal admin deletes questions" on public.questions for delete to authenticated using(public.is_portal_admin());
-drop policy if exists "Students may submit exam results" on public.exam_results;
-create policy "Students may submit exam results" on public.exam_results for insert to anon,authenticated with check(char_length(trim(student_name)) between 2 and 120 and category in ('ramakrishna','vivekananda','saradadevi') and total_questions between 1 and 200 and correct_answers between 0 and total_questions and percentage between 0 and 100);
 drop policy if exists "Only portal admin reads exam results" on public.exam_results;
 create policy "Only portal admin reads exam results" on public.exam_results for select to authenticated using(public.is_portal_admin());
+
+-- Public exam client receives no correct answers.
 create or replace function public.get_active_questions(p_category text)
 returns table(id uuid,category text,question_text text,options jsonb,difficulty text)
 language sql stable security definer set search_path=public as $$
@@ -53,11 +52,55 @@ language sql stable security definer set search_path=public as $$
 $$;
 revoke all on function public.get_active_questions(text) from public;
 grant execute on function public.get_active_questions(text) to anon,authenticated;
+
+-- Score the attempt against the private answer key and save it atomically.
+-- Input answers format: {"question-uuid":"A","another-question-uuid":"C"}
+create or replace function public.submit_exam_result(p_student_name text,p_category text,p_answers jsonb)
+returns jsonb
+language plpgsql security definer set search_path=public as $$
+declare
+ v_total integer;
+ v_correct integer;
+ v_result_id uuid;
+ v_review jsonb;
+ v_pct numeric(5,2);
+begin
+ if p_student_name is null or char_length(trim(p_student_name)) not between 2 and 120 then
+   raise exception 'Please enter a valid student name.';
+ end if;
+ if p_category not in ('ramakrishna','vivekananda','saradadevi') then
+   raise exception 'Invalid examination category.';
+ end if;
+ if p_answers is null or jsonb_typeof(p_answers)<>'object' then
+   raise exception 'Invalid answer submission.';
+ end if;
+ select count(*) into v_total from public.questions q
+ where q.category=p_category and q.is_active=true;
+ if v_total<1 then raise exception 'No active questions are available for this category.'; end if;
+ if v_total>200 then raise exception 'Question limit exceeded.'; end if;
+ select count(*) into v_correct
+ from public.questions q
+ where q.category=p_category and q.is_active=true
+ and p_answers->>q.id::text=q.correct_option;
+ select coalesce(jsonb_agg(jsonb_build_object(
+   'id',q.id,'question_text',q.question_text,'options',q.options,
+   'correct_option',q.correct_option,'selected_option',p_answers->>q.id::text,
+   'is_correct',(p_answers->>q.id::text=q.correct_option)
+ ) order by q.created_at asc),'[]'::jsonb) into v_review
+ from public.questions q where q.category=p_category and q.is_active=true;
+ v_pct=round((v_correct::numeric/v_total::numeric)*100,2);
+ insert into public.exam_results(student_name,category,total_questions,correct_answers,percentage,answers)
+ values(trim(p_student_name),p_category,v_total,v_correct,v_pct,p_answers)
+ returning id into v_result_id;
+ return jsonb_build_object('result_id',v_result_id,'total_questions',v_total,'correct_answers',v_correct,'wrong_answers',v_total-v_correct,'percentage',v_pct,'review',v_review);
+end;
+$$;
+revoke all on function public.submit_exam_result(text,text,jsonb) from public;
+grant execute on function public.submit_exam_result(text,text,jsonb) to anon,authenticated;
+
 grant usage on schema public to anon,authenticated;
-grant insert on public.exam_results to anon,authenticated;
 grant select,insert,update,delete on public.questions to authenticated;
 grant select on public.exam_results to authenticated;
-
--- Create exactly one Auth user in Supabase Dashboard, then assign trusted app_metadata
--- role = "admin" through the dashboard or trusted server-side Admin API.
--- Never assign the admin role from browser code or user-editable user_metadata.
+-- Deliberately no direct INSERT/UPDATE/DELETE grant on exam_results.
+-- Create one Auth user and assign trusted app_metadata role = "admin" using dashboard
+-- or server-side Admin API. Never assign admin privileges from browser/user_metadata.
